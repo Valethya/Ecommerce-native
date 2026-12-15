@@ -60,6 +60,14 @@ const collectionSchema = new Schema({
 collectionSchema.index({ slug: 1 }, { unique: true, name: "unique_collection_slug" });
 
 const catalogEventSchema = new Schema({
+  actorType: { type: String, required: true },
+  actorName: { type: String, required: true },
+  actorEmail: { type: String, required: true },
+  sessionId: { type: Schema.Types.ObjectId, required: true },
+  requestId: { type: String, required: true },
+  correlationId: { type: String, required: true },
+  module: { type: String, required: true },
+  result: { type: String, required: true },
   actorId: { type: Schema.Types.ObjectId, required: true },
   action: { type: String, required: true },
   entityType: { type: String, required: true },
@@ -74,3 +82,8 @@ export const CatalogProductModel: mongoose.Model<any> = (models.CatalogProduct a
 export const CatalogVariantModel: mongoose.Model<any> = (models.CatalogVariant as mongoose.Model<any> | undefined) ?? model("CatalogVariant", variantSchema);
 export const CatalogCollectionModel: mongoose.Model<any> = (models.CatalogCollection as mongoose.Model<any> | undefined) ?? model("CatalogCollection", collectionSchema);
 export const CatalogEventModel: mongoose.Model<any> = (models.CatalogEvent as mongoose.Model<any> | undefined) ?? model("CatalogEvent", catalogEventSchema);
+
+export const CatalogImage = model("CatalogImage", new Schema({
+  productId: { type: Schema.Types.ObjectId, required: true },
+  bytes: { type: Buffer, required: true }
+}));

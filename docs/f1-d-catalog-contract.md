@@ -46,6 +46,6 @@ No stock mutation or reservations (F1-E / F3); no production administrative UI (
 4. Implement media pipeline and publication validation; integrate audit evidence without silently implementing F6.
 5. Complete CI and adversarial review, then merge and update roadmap.
 
-**Open implementation decision:** Select and document image storage/optimization mechanism compatible with one independent installation per customer before enabling file uploads. Do not invent a production provider or credentials.
+**Image storage decision** — Local Sharp processing and separate MongoDB documents in the existing installation. See [implementation evidence and limits](f1-d-evidence.md).
 
 **Do not mark F1-D MERGED** until all acceptance evidence exists.

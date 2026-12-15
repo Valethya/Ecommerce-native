@@ -17,7 +17,7 @@ Implementation and review should also consult:
 
 ## Execution authority
 
-The complete sequence, dependencies, statuses, kickoff and exit criteria are maintained in [docs/roadmap.md](roadmap.md). The next candidate is F1-D, subject to explicit implementation authorization and a current baseline review. No later slice is automatically authorized by this document.
+The complete sequence, dependencies, statuses, kickoff and exit criteria are maintained in [docs/roadmap.md](roadmap.md). F1-D is active in Draft PR #6. See [evidence](f1-d-evidence.md). No later slice is automatically authorized by this document.
 
 ## Delivery slices
 
@@ -66,7 +66,7 @@ Implemented through [PR #4](https://github.com/Valethya/Ecommerce-native/pull/4)
 
 A minimal technical surface may be used only to exercise the contract. It is not a client-facing production design. Merge evidence is not a substitute for a fresh security verification; validate this boundary before relying on it in F1-D.
 
-### F1-D — catalog domain — PLANNED
+### F1-D — catalog domain — ACTIVE
 
 - products;
 - variants;

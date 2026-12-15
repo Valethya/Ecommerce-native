@@ -65,3 +65,35 @@ describe("F1-D public catalog privacy and filters", () => {
     expect(availability.status).toBe(400);
   });
 });
+
+it("binds Unicode filters and availability to one active variant and hides retired values", async () => {
+  const product = await CatalogProductModel.create({
+    name: "Chaqueta", slug: "chaqueta", status: "active",
+    options: [{ name: "Tamaño", values: ["M", "L", "XL"] }, { name: "Color", values: ["Rojo", "Azul"] }]
+  });
+  const [red] = await CatalogVariantModel.create([
+    { productId: product.id, optionKey: "a", optionValues: { Tamaño: "M", Color: "Rojo" }, priceMinor: 25 },
+    { productId: product.id, optionKey: "b", optionValues: { Tamaño: "L", Color: "Azul" }, priceMinor: 30 }
+  ]);
+  const client = request(createApp({ availableVariants: async () => [red!._id] }));
+  const query = "/catalog/products?option=Tama%C3%B1o&value=M&option=Color&value=";
+  const result = await client.get(query + "rojo&available=true").expect(200);
+  expect(result.body.products[0].options[0].values).toEqual(["M", "L"]);
+  expect((await client.get(query + "rojo&available=false")).body.products).toEqual([]);
+  expect((await client.get(query + "Azul")).body.products).toEqual([]);
+  await client.get("/catalog/products?option=a.b&value=M").expect(400);
+  await client.get("/catalog/products?option=__proto__&value=M").expect(400);
+});
+
+it("orders manually before paging and escapes literal search", async () => {
+  const c = await CatalogCollectionModel.create({ name: "Sale", slug: "sale" });
+  const products = await CatalogProductModel.insertMany(Array.from({ length: 21 }, (_, i) => ({
+    name: "Item." + i, slug: "item-" + i, status: "active", collectionIds: [c.id], collectionPositions: { [c.id]: 21 - i }
+  })));
+  await CatalogVariantModel.insertMany(products.map(p => ({ productId: p._id, optionKey: "[]", priceMinor: 1 })));
+  const list = "/catalog/products?collection=sale&search=item.";
+  expect((await request(app).get(list)).body.products[0].slug).toBe("item-20");
+  const page = await request(app).get(list + "&page=2").expect(200);
+  expect(page.body.products.map((p: { slug: string }) => p.slug)).toEqual(["item-0"]);
+  expect((await request(app).get("/catalog/products?search=.*")).body.products).toEqual([]);
+});

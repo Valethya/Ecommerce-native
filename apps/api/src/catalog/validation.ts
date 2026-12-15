@@ -52,12 +52,19 @@ export function normalizeSku(sku: string | null | undefined): string | null {
   return normalized;
 }
 
+export function validOptionName(name: string): boolean {
+  return /^[\p{L}\p{M}\p{N} _-]{1,100}$/u.test(name) && name.trim() === name &&
+    !["constructor", "prototype", "__proto__"].includes(name);
+}
+
 export function validateOptions(options: CatalogOption[]): void {
   assert(options.length <= MAX_OPTION_TYPES, "too_many_option_types");
   const names = new Set<string>();
   for (const option of options) {
     const name = option.name.trim().toLocaleLowerCase("en");
     assert(name.length > 0 && !names.has(name), "duplicate_or_empty_option_name");
+    assert(validOptionName(option.name), "invalid_option_name");
+    assert(option.values.every(v => !v.includes("\0") && v === v.trim() && v.length <= 100), "invalid_option_value");
     names.add(name);
     assert(option.values.length > 0, "empty_option_values");
     const values = option.values.map(value => value.trim().toLocaleLowerCase("en"));
@@ -73,13 +80,15 @@ export function optionCombinationKey(
   const expected = options.map(option => option.name.trim());
   assert(Object.keys(values).length === expected.length, "option_count_mismatch");
   const pairs = expected.map(name => {
+    assert(Object.hasOwn(values, name), "missing_option_value");
     const value = values[name]?.trim();
+    assert(value === values[name], "invalid_option_value");
     assert(value, "missing_option_value");
     const option = options.find(item => item.name.trim() === name);
     assert(option?.values.some(allowed => allowed.toLocaleLowerCase("en") === value.toLocaleLowerCase("en")), "unknown_option_value");
     return [name.toLocaleLowerCase("en"), value.toLocaleLowerCase("en")];
   });
-  return JSON.stringify(pairs);
+  return JSON.stringify(pairs.sort(([a], [b]) => a! < b! ? -1 : 1));
 }
 
 export function validatePublication(input: PublicationInput): void {

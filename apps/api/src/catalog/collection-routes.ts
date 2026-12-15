@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 import type { AdminAuthConfig } from "../admin/config.js";
 import { asyncRoute, isDuplicateKey, objectBody, objectIdText, sendError } from "../admin/http-helpers.js";
 import { createRequireAuth, createRequireCsrf } from "../admin/middleware.js";
-import { getContext } from "../admin/session.js";
+import { catalogActor } from "./audit.js";
 import { CatalogCollectionModel, CatalogEventModel } from "./models.js";
 import { CatalogValidationError, normalizeSlug } from "./validation.js";
 
@@ -11,9 +11,11 @@ export function createCatalogCollectionRouter(config: AdminAuthConfig): Router {
   const router = Router();
   const auth = createRequireAuth(config);
   const csrf = createRequireCsrf();
-  router.get("/collections", auth("catalog:read"), asyncRoute(async (_req, res) => {
-    const collections = await CatalogCollectionModel.find({}).sort({ position: 1, _id: 1 }).limit(500).lean();
-    res.json({ collections });
+  router.get("/collections", auth("catalog:read"), asyncRoute(async (req, res) => {
+    const page = Number(req.query.page ?? 1);
+    if (!Number.isSafeInteger(page) || page < 1 || page > 100000) return sendError(res, 400, "invalid_page");
+    const collections = await CatalogCollectionModel.find({}).sort({ position: 1, _id: 1 }).skip((page - 1) * 500).limit(500).lean();
+    res.json({ collections, page });
   }));
   router.post("/collections", auth("catalog:manage"), csrf, asyncRoute(async (req, res) => {
     const body = objectBody(req.body);
@@ -25,14 +27,14 @@ export function createCatalogCollectionRouter(config: AdminAuthConfig): Router {
     }
     try {
       const slug = normalizeSlug(body.slug);
-      const actorId = getContext(res).account._id;
+      const actor = catalogActor(res);
       const result = await mongoose.connection.transaction(async session => {
         const [collection] = await CatalogCollectionModel.create([{
           name: (body.name as string).trim(), slug, position: body.position ?? 0, status: "active"
         }], { session });
         if (!collection) throw new Error("collection_creation_failed");
         await CatalogEventModel.create([{
-          actorId, action: "collection.created", entityType: "collection", entityId: collection._id,
+          ...actor, action: "collection.created", entityType: "collection", entityId: collection._id,
           before: null, after: { name: collection.name, slug, position: collection.position, status: "active" }
         }], { session });
         return String(collection._id);
@@ -69,7 +71,7 @@ export function createCatalogCollectionRouter(config: AdminAuthConfig): Router {
         if (typeof body.slug !== "string") return sendError(res, 400, "invalid_slug");
         changes.slug = normalizeSlug(body.slug);
       }
-      const actorId = getContext(res).account._id;
+      const actor = catalogActor(res);
       const result = await mongoose.connection.transaction(async session => {
         const collection = await CatalogCollectionModel.findById(id).session(session).lean();
         if (!collection) return null;
@@ -81,7 +83,7 @@ export function createCatalogCollectionRouter(config: AdminAuthConfig): Router {
         );
         if (updated.modifiedCount !== 1) throw new Error("collection_conflict");
         await CatalogEventModel.create([{
-          actorId, action: "collection.updated", entityType: "collection", entityId: collection._id,
+          ...actor, action: "collection.updated", entityType: "collection", entityId: collection._id,
           before, after: changes
         }], { session });
         return { id };

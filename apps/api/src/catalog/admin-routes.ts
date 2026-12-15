@@ -1,3 +1,4 @@
+import { createAssetRouter } from "./assets.js";
 import { Router } from "express";
 import { createCatalogEditRouter } from "./edit-routes.js";
 import { createCatalogCollectionRouter } from "./collection-routes.js";
@@ -5,14 +6,15 @@ import mongoose from "mongoose";
 import type { AdminAuthConfig } from "../admin/config.js";
 import { asyncRoute, isDuplicateKey, objectBody, objectIdText, sendError } from "../admin/http-helpers.js";
 import { createRequireAuth, createRequireCsrf } from "../admin/middleware.js";
-import { getContext } from "../admin/session.js";
-import { CatalogEventModel, CatalogProductModel, CatalogVariantModel } from "./models.js";
-import { CatalogValidationError, normalizeSlug, optionCombinationKey, validateOptions, validatePublication } from "./validation.js";
+import { catalogActor } from "./audit.js";
+import { CatalogImage, CatalogEventModel, CatalogProductModel, CatalogVariantModel } from "./models.js";
+import { CatalogValidationError, normalizeSlug, validatePublication } from "./validation.js";
 
 export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
   const router = Router();
   const auth = createRequireAuth(config);
   const csrf = createRequireCsrf();
+  router.use(createAssetRouter(config));
   router.use(createCatalogEditRouter(config));
   router.use(createCatalogCollectionRouter(config));
 
@@ -39,26 +41,25 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const description = typeof body.description === "string" ? body.description.trim() : "";
     const rawSlug = body.slug;
-    if (!name || name.length > 200 || description.length > 20000 || typeof rawSlug !== "string") {
+    if (Object.keys(body).some(k => !["name", "description", "slug"].includes(k)) ||
+      ("description" in body && typeof body.description !== "string") || !name || name.length > 200 || description.length > 20000 || typeof rawSlug !== "string") {
       return sendError(res, 400, "invalid_product");
     }
     let slug: string;
     try {
       slug = normalizeSlug(rawSlug);
-      validateOptions([]);
-      optionCombinationKey([], {});
     } catch (error) {
       if (error instanceof CatalogValidationError) return sendError(res, 400, error.message);
       throw error;
     }
-    const actor = getContext(res).account;
+    const actor = catalogActor(res);
     try {
       const createdId = await mongoose.connection.transaction(async (session) => {
         const [product] = await CatalogProductModel.create([{
           name, description, slug, status: "draft", options: [], images: []
         }], { session });
         if (!product) throw new Error("product_creation_failed");
-        await CatalogVariantModel.create([{
+        const [initial] = await CatalogVariantModel.create([{
           productId: product._id,
           optionKey: "[]",
           optionValues: {},
@@ -67,13 +68,16 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
           active: false
         }], { session });
         await CatalogEventModel.create([{
-          actorId: actor._id,
+          ...actor, action: "variant.initialized", entityType: "variant", entityId: initial!._id,
+          before: null, after: initial!.toObject({ flattenMaps: true })
+        }, {
+          ...actor,
           action: "product.created",
           entityType: "product",
           entityId: product._id,
           before: null,
           after: { name, description, slug, status: "draft" }
-        }], { session });
+        }], { session, ordered: true });
         return String(product._id);
       });
       res.status(201).json({ id: createdId, status: "draft" });
@@ -89,7 +93,7 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
     const action = body.action;
     const reason = typeof body.reason === "string" && body.reason.trim().length <= 500
       ? body.reason.trim() : null;
-    if (!id || !["publish", "unpublish", "archive", "restore"].includes(String(action))) {
+    if (Object.keys(body).some(k => !["action", "reason"].includes(k)) || !id || typeof action !== "string" || ("reason" in body && !reason) || !["publish", "unpublish", "archive", "restore"].includes(String(action))) {
       return sendError(res, 400, "invalid_status_request");
     }
     const transitions: Record<string, { from: string[]; to: string }> = {
@@ -99,14 +103,19 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
       restore: { from: ["archived"], to: "draft" }
     };
     const transition = transitions[String(action)]!;
-    const actor = getContext(res).account;
+    const actor = catalogActor(res);
     try {
       const result = await mongoose.connection.transaction(async (session) => {
         const product = await CatalogProductModel.findById(id).session(session).lean();
         if (!product) return { status: 404, error: "product_not_found" };
         if (!transition.from.includes(product.status)) return { status: 409, error: "invalid_status_transition" };
         if (action === "publish") {
-          const variants = await CatalogVariantModel.find({ productId: id }).session(session).lean();
+          const ids = product.images.map((image: { assetId: string }) => image.assetId);
+          if (ids.some((key: string) => !objectIdText(key)) ||
+              await CatalogImage.countDocuments({ productId: id, _id: { $in: ids } }).session(session) !== ids.length) {
+            throw new CatalogValidationError("missing_image_asset");
+          }
+          const variants = await CatalogVariantModel.find({ productId: id, active: true }).session(session).lean();
           validatePublication({
             name: product.name, slug: product.slug,
             images: product.images, primaryImageAssetId: product.primaryImageAssetId,
@@ -128,7 +137,7 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
         );
         if (updated.modifiedCount !== 1) return { status: 409, error: "concurrent_catalog_change" };
         await CatalogEventModel.create([{
-          actorId: actor._id, action: "product." + String(action),
+          ...actor, action: "product." + String(action),
           entityType: "product", entityId: product._id,
           before: { status: product.status }, after: { status: transition.to }, reason
         }], { session });

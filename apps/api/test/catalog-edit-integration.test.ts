@@ -1,3 +1,7 @@
+import sharp from "sharp";
+import { vi } from "vitest";
+import { AdminAccountModel } from "../src/admin/models.js";
+import { CatalogImage } from "../src/catalog/models.js";
 import mongoose from "mongoose";
 import { generate } from "otplib";
 import request from "supertest";
@@ -165,4 +169,145 @@ describe("F1-D transactional catalog edits", () => {
     expect(await CatalogEventModel.countDocuments({ entityType: "collection" })).toBe(3);
   });
 
+});
+
+const root = "/admin/catalog/products";
+async function draft() {
+  const { agent, csrf } = await owner();
+  const headers = { "x-csrf-token": csrf };
+  const created = await agent.post(root).set(headers).send({ name: "Item", slug: "item" }).expect(201);
+  const productId = created.body.id;
+  const variant = await CatalogVariantModel.findOne({ productId }).orFail();
+  const path = root + "/" + productId;
+  return { agent, headers, path, productId, variant, offer: path + "/variants/" + variant.id };
+}
+
+it("preserves ordered identities across explicit draft conversions and concurrent inserts", async () => {
+  const { agent, headers, path, productId, variant, offer } = await draft();
+  await CatalogVariantModel.updateOne({ _id: variant.id }, { hasOrderHistory: true });
+  await agent.patch(offer).set(headers).send({ active: true, sku: "original", priceMinor: 101 }).expect(200);
+  const options = [{ name: "Tamaño", values: ["M", "L"] }];
+  await agent.patch(path + "/options").set(headers).send({ options, seed: { Tamaño: "M" } }).expect(200);
+  await agent.patch(offer).set(headers).send({ active: true }).expect(422);
+  const create = () => agent.post(path + "/variants").set(headers)
+    .send({ optionValues: { Tamaño: "L" }, priceMinor: 120, active: true });
+  expect((await Promise.all([create(), create()])).map(r => r.status).sort()).toEqual([201, 409]);
+  await agent.patch(path + "/options").set(headers).send({ options: [], seed: {} }).expect(200);
+  await agent.patch(offer).set(headers).send({ active: true }).expect(200);
+  expect(await CatalogVariantModel.countDocuments({ productId })).toBe(3);
+  expect(await CatalogVariantModel.findById(variant.id).lean()).toMatchObject({
+    hasOrderHistory: true, optionKey: "[]", sku: "ORIGINAL", priceMinor: 101, active: true
+  });
+});
+
+it("serializes concurrent slug and SKU claims", async () => {
+  const { agent, headers, offer } = await draft();
+  const create = () => agent.post(root).set(headers).send({ name: "Other", slug: "other" });
+  const results = await Promise.all([create(), create()]);
+  expect(results.map(r => r.status).sort()).toEqual([201, 409]);
+  const productId = results.find(r => r.status === 201)!.body.id;
+  const other = await CatalogVariantModel.findOne({ productId }).orFail();
+  const edits = await Promise.all([offer, root + "/" + productId + "/variants/" + other.id]
+    .map(path => agent.patch(path).set(headers).send({ sku: "sku" })));
+  expect(edits.map(r => r.status).sort()).toEqual([200, 409]);
+  expect(await CatalogEventModel.countDocuments({ action: "variant.updated" })).toBe(1);
+});
+
+it("rolls back the aggregate and its initial variant if audit fails", async () => {
+  const { agent, csrf } = await owner();
+  const spy = vi.spyOn(CatalogEventModel, "create").mockRejectedValueOnce(new Error("audit unavailable"));
+  try {
+    await agent.post(root).set("x-csrf-token", csrf).send({ name: "Item", slug: "item" }).expect(500);
+    expect(spy).toHaveBeenCalled();
+  } finally { spy.mockRestore(); }
+  expect(await CatalogProductModel.countDocuments()).toBe(0);
+  expect(await CatalogVariantModel.countDocuments()).toBe(0);
+  expect(await CatalogEventModel.countDocuments()).toBe(0);
+});
+
+it("denies read-only mutations and access after permission revocation", async () => {
+  const { agent, headers, path } = await draft();
+  await AdminAccountModel.updateOne({}, { role: "collaborator", permissions: ["catalog:read"] });
+  await agent.get(path).expect(200);
+  await agent.put(path + "/collections").set(headers).send({ collections: [] }).expect(403);
+  await agent.post(path + "/images").set(headers).send({}).expect(403);
+  await AdminAccountModel.updateOne({}, { permissions: ["inventory:manage"] });
+  await agent.get(path).expect(403);
+});
+
+it("validates real media, references, publication, fallback, retirement and restoration", async () => {
+  const { agent, headers, path, offer, variant } = await draft();
+  const status = (action: unknown) => agent.post(path + "/status").set(headers).send({ action });
+  await status(["publish"]).expect(400);
+  await status("publish").expect(422);
+  const png = await sharp({ create: { width: 1700, height: 12, channels: 3, background: "red" } }).png().toBuffer();
+  const upload = (input: Buffer) => agent.post(path + "/images").set(headers).type("image/png").send(input);
+  await upload(Buffer.from("invalid")).expect(422);
+  const first = (await upload(png).expect(200)).body.primaryImageAssetId;
+  await request(app).get("/catalog/images/" + first).expect(404);
+  await agent.patch(offer).set(headers).send({ priceMinor: 10, active: true, imageAssetId: first }).expect(200);
+  const replaced = await agent.put(path + "/images/" + first).set(headers).type("image/png").send(png).expect(200);
+  const second = replaced.body.primaryImageAssetId;
+  expect((await CatalogVariantModel.findById(variant.id))!.imageAssetId).toBe(second);
+  expect(await CatalogImage.findById(first)).toBeNull();
+  const third = (await upload(png)).body.images[1].assetId;
+  const gallery = (ids: string[]) => agent.put(path + "/gallery").set(headers)
+    .send({ images: ids.map(assetId => ({ assetId })), primaryImageAssetId: ids[0] ?? null });
+  await gallery([first]).expect(422);
+  await gallery([third, second]).expect(200);
+  await gallery([third]).expect(200);
+  expect((await CatalogVariantModel.findById(variant.id))!.imageAssetId).toBeNull();
+  const assign = (id: string) => agent.put(path + "/collections").set(headers).send({ collections: [{ id, position: 3 }] });
+  await assign(variant.id).expect(422);
+  const c = await agent.post("/admin/catalog/collections").set(headers).send({ name: "Summer", slug: "summer" });
+  await assign(c.body.id).expect(200);
+  await status("publish").expect(200);
+  await gallery([]).expect(422);
+  const img = await request(app).get("/catalog/images/" + third).expect(200);
+  expect(await sharp(img.body).metadata()).toMatchObject({ format: "webp", width: 1600 });
+  const listing = await request(app).get("/catalog/products?collection=summer").expect(200);
+  expect(listing.body.products[0].variants[0].imageAssetId).toBe(third);
+  await agent.patch(path).set(headers).send({ purchaseLimit: 8 }).expect(200);
+  expect((await CatalogVariantModel.findById(variant.id))!.purchaseLimit).toBe(8);
+  await agent.patch(offer).set(headers).send({ active: false }).expect(200);
+  expect((await agent.get(path)).body.product.status).toBe("draft");
+  await agent.patch(offer).set(headers).send({ active: true }).expect(200);
+  await status("publish").expect(200);
+  await status("unpublish").expect(200);
+  await status("publish").expect(200);
+  await status("archive").expect(200);
+  await request(app).get("/catalog/images/" + third).expect(404);
+  await status("publish").expect(409);
+  expect((await status("restore").expect(200)).body.status).toBe("draft");
+});
+
+it("protects the active cap under racing draft activations", async () => {
+  const { agent, headers, path, productId } = await draft();
+  const values = Array.from({ length: 101 }, (_, i) => String(i));
+  await CatalogProductModel.updateOne({ _id: productId }, { options: [{ name: "Size", values }] });
+  const variants = await CatalogVariantModel.insertMany(values.map((Size, i) => ({
+    productId, optionValues: { Size }, optionKey: JSON.stringify([["size", Size]]), active: i < 99, priceMinor: 10
+  })));
+  const edits = await Promise.all(variants.slice(-2).map(v =>
+    agent.patch(path + "/variants/" + v._id).set(headers).send({ active: true })));
+  expect(edits.map(r => r.status).sort()).toEqual([200, 422]);
+  expect(await CatalogVariantModel.countDocuments({ productId, active: true })).toBe(100);
+});
+
+it("rolls back media on audit failure and enforces twelve assets", async () => {
+  const { agent, headers, path } = await draft();
+  const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer();
+  const upload = () => agent.post(path + "/images").set(headers).type("image/png").send(png);
+  const spy = vi.spyOn(CatalogEventModel, "create").mockRejectedValueOnce(new Error("audit unavailable"));
+  try { await upload().expect(500); } finally { spy.mockRestore(); }
+  expect(await CatalogImage.countDocuments()).toBe(0);
+  expect((await agent.get(path)).body.product.images).toHaveLength(0);
+  for (let i = 0; i < 12; i++) await upload().expect(200);
+  await upload().expect(422);
+  expect(await CatalogImage.countDocuments()).toBe(12);
+  expect(await CatalogEventModel.countDocuments({ action: "product.upload" })).toBe(12);
+  const event = await CatalogEventModel.findOne({ action: "product.upload" }).lean();
+  expect(event).toMatchObject({ actorName: "Owner", actorEmail: "owner@example.test", result: "succeeded" });
+  expect(event!.sessionId).toBeTruthy();
+  expect(event!.requestId).toBe(event!.correlationId);
 });

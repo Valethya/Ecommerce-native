@@ -1,3 +1,5 @@
+import { imageReader } from "./assets.js";
+import { validOptionName } from "./validation.js";
 import mongoose from "mongoose";
 import { Router } from "express";
 import { asyncRoute, sendError } from "../admin/http-helpers.js";
@@ -13,8 +15,11 @@ const variantProjection = {
 function escapedRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-export function createPublicCatalogRouter(): Router {
+// Inventory supplies authoritative variant IDs when the optional filter is enabled.
+export type AvailableVariants = () => Promise<mongoose.Types.ObjectId[]>;
+export function createPublicCatalogRouter(availableVariants?: AvailableVariants): Router {
   const router = Router();
+  router.get("/images/:assetId", imageReader(true));
   router.get("/collections", asyncRoute(async (_req, res) => {
     const collections = await CatalogCollectionModel.find({ status: "active" },
       { name: 1, slug: 1, position: 1 }).sort({ position: 1, _id: 1 }).lean();
@@ -25,17 +30,19 @@ export function createPublicCatalogRouter(): Router {
     if (!Number.isSafeInteger(page) || page < 1 || page > 10000) return sendError(res, 400, "invalid_page");
     const search = req.query.search;
     const collection = req.query.collection;
-    const option = req.query.option;
-    const value = req.query.value;
-    if ((search !== undefined && (typeof search !== "string" || search.length > 100)) ||
+    const list = (v: unknown) => v === undefined ? [] : Array.isArray(v) ? v : [v];
+    const options = list(req.query.option);
+    const values = list(req.query.value);
+    const available = req.query.available;
+    if ((search !== undefined && (typeof search !== "string" || search.includes("\0") || search.length > 100)) ||
       (collection !== undefined && (typeof collection !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(collection))) ||
-      ((option === undefined) !== (value === undefined)) ||
-      (option !== undefined && (typeof option !== "string" || !/^[A-Za-z0-9 _-]{1,100}$/.test(option) ||
-        typeof value !== "string" || !value.trim() || value.length > 100))) {
+      options.length !== values.length || options.length > 3 ||
+      options.some(o => typeof o !== "string" || !validOptionName(o)) ||
+      values.some(v => typeof v !== "string" || !v.trim() || v.includes("\0") || v.length > 100) ||
+      (available !== undefined && available !== "true" && available !== "false")) {
       return sendError(res, 400, "invalid_catalog_filter");
     }
-    // Availability depends on authoritative inventory introduced in F1-E.
-    if (req.query.available !== undefined) return sendError(res, 400, "availability_not_supported");
+    if (available !== undefined && !availableVariants) return sendError(res, 400, "availability_not_supported");
     const filter: Record<string, unknown> = { status: "active" };
     if (typeof search === "string" && search.trim()) {
       filter.name = { $regex: escapedRegex(search.trim()), $options: "i" };
@@ -47,20 +54,30 @@ export function createPublicCatalogRouter(): Router {
       collectionId = found._id;
       filter.collectionIds = collectionId;
     }
-    let matchingProductIds: mongoose.Types.ObjectId[] | undefined;
-    if (typeof option === "string" && typeof value === "string") {
-      const matching = await CatalogVariantModel.find({
-        active: true,
-        ["optionValues." + option]: { $regex: "^" + escapedRegex(value.trim()) + "$", $options: "i" }
-      }, { productId: 1 }).lean();
-      matchingProductIds = matching.map((v: { productId: mongoose.Types.ObjectId }) => v.productId);
-      filter._id = { $in: matchingProductIds };
+    const match: Record<string, unknown> = { active: true };
+    if (available !== undefined && availableVariants) {
+      match._id = { [available === "true" ? "$in" : "$nin"]: await availableVariants() };
     }
+    if (options.length) match.$and = options.map((name, i) => ({
+      ["optionValues." + name]: { $regex: "\\A" + escapedRegex(values[i].trim()) + "\\z", $options: "i" }
+    }));
     const sort: Record<string, 1> = collectionId ? { ["collectionPositions." + String(collectionId)]: 1, _id: 1 } : { _id: 1 };
-    const products = await CatalogProductModel.find(filter, productProjection)
-      .sort(sort).skip((page - 1) * 20).limit(20).lean();
-    const ids = products.map((p: { _id: unknown }) => p._id);
-    const variants = await CatalogVariantModel.find({ productId: { $in: ids }, active: true }, variantProjection).lean();
+    // Apply all predicates to a single offer before pagination. Keep all active siblings for selection.
+    const products = await CatalogProductModel.aggregate([
+      { $match: filter },
+      { $sort: sort },
+      { $project: productProjection },
+      { $lookup: {
+        from: CatalogVariantModel.collection.name, localField: "_id", foreignField: "productId",
+        pipeline: [{ $match: match }, { $limit: 1 }, { $project: { _id: 1 } }], as: "eligible"
+      } },
+      { $match: { "eligible.0": { $exists: true } } },
+      { $skip: (page - 1) * 20 }, { $limit: 20 }, { $unset: "eligible" },
+      { $lookup: {
+        from: CatalogVariantModel.collection.name, localField: "_id", foreignField: "productId",
+        pipeline: [{ $match: { active: true } }, { $project: variantProjection }], as: "variants"
+      } }
+    ]);
     // Only expose active collection identifiers; archived collections must not leak into public results.
     const allCollectionIds = products.flatMap((p: { collectionIds?: mongoose.Types.ObjectId[] }) => p.collectionIds ?? []);
     const activeCollections = await CatalogCollectionModel.find({
@@ -73,7 +90,12 @@ export function createPublicCatalogRouter(): Router {
       collectionPositions: Object.fromEntries(
         Object.entries(product.collectionPositions ?? {}).filter(([id]) => activeIds.has(id))
       ),
-      variants: variants.filter((variant: { productId: unknown }) => String(variant.productId) === String(product._id))
+      options: (product.options ?? []).map((o: { name: string; values: string[] }) => ({
+        name: o.name,
+        values: o.values.filter(value => product.variants.some((v: any) =>
+          v.optionValues?.[o.name]?.toLowerCase() === value.toLowerCase()))
+      })),
+      variants: product.variants.map((v: any) => ({ ...v, imageAssetId: v.imageAssetId ?? product.primaryImageAssetId }))
     })), page });
   }));
   return router;
