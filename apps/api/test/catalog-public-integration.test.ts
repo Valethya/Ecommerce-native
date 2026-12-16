@@ -97,3 +97,18 @@ it("orders manually before paging and escapes literal search", async () => {
   expect(page.body.products.map((p: { slug: string }) => p.slug)).toEqual(["item-0"]);
   expect((await request(app).get("/catalog/products?search=.*")).body.products).toEqual([]);
 });
+
+it("never combines a retired collection with a product published after retirement", async () => {
+  const collection = await CatalogCollectionModel.create({ name: "Season", slug: "season" });
+  const product = await CatalogProductModel.create({
+    name: "New", slug: "new", status: "draft", collectionIds: [collection.id]
+  });
+  const variant = await CatalogVariantModel.create({ productId: product.id, optionKey: "[]", priceMinor: 5 });
+  const client = request(createApp({ availableVariants: async () => {
+    await CatalogCollectionModel.updateOne({ _id: collection.id }, { status: "archived" });
+    await CatalogProductModel.updateOne({ _id: product.id }, { status: "active" });
+    return [variant._id];
+  } }));
+  const response = await client.get("/catalog/products?collection=season&available=true").expect(200);
+  expect(response.body.products).toEqual([]);
+});

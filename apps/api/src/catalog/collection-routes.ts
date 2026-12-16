@@ -1,9 +1,9 @@
 import { Router } from "express";
 import mongoose from "mongoose";
 import type { AdminAuthConfig } from "../admin/config.js";
-import { asyncRoute, isDuplicateKey, objectBody, objectIdText, sendError } from "../admin/http-helpers.js";
+import { asyncRoute, isDuplicateKey, objectBody, objectIdText } from "../admin/http-helpers.js";
 import { createRequireAuth, createRequireCsrf } from "../admin/middleware.js";
-import { catalogActor } from "./audit.js";
+import { catalogError, catalogActor } from "./audit.js";
 import { CatalogCollectionModel, CatalogEventModel } from "./models.js";
 import { CatalogValidationError, normalizeSlug } from "./validation.js";
 
@@ -13,7 +13,7 @@ export function createCatalogCollectionRouter(config: AdminAuthConfig): Router {
   const csrf = createRequireCsrf();
   router.get("/collections", auth("catalog:read"), asyncRoute(async (req, res) => {
     const page = Number(req.query.page ?? 1);
-    if (!Number.isSafeInteger(page) || page < 1 || page > 100000) return sendError(res, 400, "invalid_page");
+    if (!Number.isSafeInteger(page) || page < 1 || page > 100000) return catalogError(res, 400, "invalid_page");
     const collections = await CatalogCollectionModel.find({}).sort({ position: 1, _id: 1 }).skip((page - 1) * 500).limit(500).lean();
     res.json({ collections, page });
   }));
@@ -23,12 +23,12 @@ export function createCatalogCollectionRouter(config: AdminAuthConfig): Router {
       typeof body.name !== "string" || !body.name.trim() || body.name.length > 200 ||
       typeof body.slug !== "string" ||
       (body.position !== undefined && !Number.isSafeInteger(body.position))) {
-      return sendError(res, 400, "invalid_collection");
+      return catalogError(res, 400, "invalid_collection");
     }
     try {
       const slug = normalizeSlug(body.slug);
-      const actor = catalogActor(res);
       const result = await mongoose.connection.transaction(async session => {
+        const actor = await catalogActor(res, session);
         const [collection] = await CatalogCollectionModel.create([{
           name: (body.name as string).trim(), slug, position: body.position ?? 0, status: "active"
         }], { session });
@@ -41,8 +41,8 @@ export function createCatalogCollectionRouter(config: AdminAuthConfig): Router {
       });
       res.status(201).json({ id: result });
     } catch (error) {
-      if (error instanceof CatalogValidationError) return sendError(res, 400, error.message);
-      if (isDuplicateKey(error)) return sendError(res, 409, "catalog_conflict");
+      if (error instanceof CatalogValidationError) return catalogError(res, 400, error.message);
+      if (isDuplicateKey(error)) return catalogError(res, 409, "catalog_conflict");
       throw error;
     }
   }));
@@ -51,28 +51,28 @@ export function createCatalogCollectionRouter(config: AdminAuthConfig): Router {
     const body = objectBody(req.body);
     if (!id || !Object.keys(body).length ||
       Object.keys(body).some(k => !["name", "slug", "position", "status"].includes(k))) {
-      return sendError(res, 400, "invalid_collection_patch");
+      return catalogError(res, 400, "invalid_collection_patch");
     }
     const changes: Record<string, string | number> = {};
     if ("name" in body) {
-      if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 200) return sendError(res, 400, "invalid_name");
+      if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 200) return catalogError(res, 400, "invalid_name");
       changes.name = body.name.trim();
     }
     if ("position" in body) {
-      if (!Number.isSafeInteger(body.position)) return sendError(res, 400, "invalid_position");
+      if (!Number.isSafeInteger(body.position)) return catalogError(res, 400, "invalid_position");
       changes.position = body.position as number;
     }
     if ("status" in body) {
-      if (body.status !== "active" && body.status !== "archived") return sendError(res, 400, "invalid_status");
+      if (body.status !== "active" && body.status !== "archived") return catalogError(res, 400, "invalid_status");
       changes.status = body.status;
     }
     try {
       if ("slug" in body) {
-        if (typeof body.slug !== "string") return sendError(res, 400, "invalid_slug");
+        if (typeof body.slug !== "string") return catalogError(res, 400, "invalid_slug");
         changes.slug = normalizeSlug(body.slug);
       }
-      const actor = catalogActor(res);
       const result = await mongoose.connection.transaction(async session => {
+        const actor = await catalogActor(res, session);
         const collection = await CatalogCollectionModel.findById(id).session(session).lean();
         if (!collection) return null;
         const before: Record<string, unknown> = {};
@@ -88,11 +88,11 @@ export function createCatalogCollectionRouter(config: AdminAuthConfig): Router {
         }], { session });
         return { id };
       });
-      if (!result) return sendError(res, 404, "collection_not_found");
+      if (!result) return catalogError(res, 404, "collection_not_found");
       res.json(result);
     } catch (error) {
-      if (error instanceof CatalogValidationError) return sendError(res, 400, error.message);
-      if (isDuplicateKey(error) || (error instanceof Error && /conflict/i.test(error.message))) return sendError(res, 409, "catalog_conflict");
+      if (error instanceof CatalogValidationError) return catalogError(res, 400, error.message);
+      if (isDuplicateKey(error) || (error instanceof Error && /conflict/i.test(error.message))) return catalogError(res, 409, "catalog_conflict");
       throw error;
     }
   }));

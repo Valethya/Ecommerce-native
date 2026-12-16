@@ -4,9 +4,9 @@ import { createCatalogEditRouter } from "./edit-routes.js";
 import { createCatalogCollectionRouter } from "./collection-routes.js";
 import mongoose from "mongoose";
 import type { AdminAuthConfig } from "../admin/config.js";
-import { asyncRoute, isDuplicateKey, objectBody, objectIdText, sendError } from "../admin/http-helpers.js";
+import { asyncRoute, isDuplicateKey, objectBody, objectIdText } from "../admin/http-helpers.js";
 import { createRequireAuth, createRequireCsrf } from "../admin/middleware.js";
-import { catalogActor } from "./audit.js";
+import { catalogError, catalogActor, checkVersion, guardErrors, productTag } from "./audit.js";
 import { CatalogImage, CatalogEventModel, CatalogProductModel, CatalogVariantModel } from "./models.js";
 import { CatalogValidationError, normalizeSlug, validatePublication } from "./validation.js";
 
@@ -20,18 +20,23 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
 
   router.get("/products", auth("catalog:read"), asyncRoute(async (req, res) => {
     const page = Number(req.query.page ?? 1);
-    if (!Number.isSafeInteger(page) || page < 1 || page > 100000) return sendError(res, 400, "invalid_page");
+    if (!Number.isSafeInteger(page) || page < 1 || page > 100000) return catalogError(res, 400, "invalid_page");
     const products = await CatalogProductModel.find({}).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * 25).limit(25).lean();
     res.json({ products, page });
   }));
 
   router.get("/products/:productId", auth("catalog:read"), asyncRoute(async (req, res) => {
     const id = objectIdText(req.params.productId);
-    if (!id) return sendError(res, 400, "invalid_product_id");
-    const product = await CatalogProductModel.findById(id).lean();
-    if (!product) return sendError(res, 404, "product_not_found");
-    const variants = await CatalogVariantModel.find({ productId: id }).sort({ _id: 1 }).lean();
-    res.json({ product, variants });
+    if (!id) return catalogError(res, 400, "invalid_product_id");
+    const session = await mongoose.connection.startSession({ snapshot: true });
+    try {
+      const product = await CatalogProductModel.findById(id).session(session).lean();
+      if (!product) return catalogError(res, 404, "product_not_found");
+      const variants = await CatalogVariantModel.find({ productId: id }).session(session).sort({ _id: 1 }).lean();
+      res.set("ETag", productTag(product)).json({ product, variants });
+    } finally {
+      await session.endSession();
+    }
   }));
 
   // Draft creation is transactional: the product is never persisted without its default variant.
@@ -43,18 +48,18 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
     const rawSlug = body.slug;
     if (Object.keys(body).some(k => !["name", "description", "slug"].includes(k)) ||
       ("description" in body && typeof body.description !== "string") || !name || name.length > 200 || description.length > 20000 || typeof rawSlug !== "string") {
-      return sendError(res, 400, "invalid_product");
+      return catalogError(res, 400, "invalid_product");
     }
     let slug: string;
     try {
       slug = normalizeSlug(rawSlug);
     } catch (error) {
-      if (error instanceof CatalogValidationError) return sendError(res, 400, error.message);
+      if (error instanceof CatalogValidationError) return catalogError(res, 400, error.message);
       throw error;
     }
-    const actor = catalogActor(res);
     try {
       const createdId = await mongoose.connection.transaction(async (session) => {
+        const actor = await catalogActor(res, session);
         const [product] = await CatalogProductModel.create([{
           name, description, slug, status: "draft", options: [], images: []
         }], { session });
@@ -82,7 +87,7 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
       });
       res.status(201).json({ id: createdId, status: "draft" });
     } catch (error) {
-      if (isDuplicateKey(error)) return sendError(res, 409, "catalog_conflict");
+      if (isDuplicateKey(error)) return catalogError(res, 409, "catalog_conflict");
       throw error;
     }
   }));
@@ -94,7 +99,7 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
     const reason = typeof body.reason === "string" && body.reason.trim().length <= 500
       ? body.reason.trim() : null;
     if (Object.keys(body).some(k => !["action", "reason"].includes(k)) || !id || typeof action !== "string" || ("reason" in body && !reason) || !["publish", "unpublish", "archive", "restore"].includes(String(action))) {
-      return sendError(res, 400, "invalid_status_request");
+      return catalogError(res, 400, "invalid_status_request");
     }
     const transitions: Record<string, { from: string[]; to: string }> = {
       publish: { from: ["draft"], to: "active" },
@@ -103,11 +108,12 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
       restore: { from: ["archived"], to: "draft" }
     };
     const transition = transitions[String(action)]!;
-    const actor = catalogActor(res);
     try {
       const result = await mongoose.connection.transaction(async (session) => {
+        const actor = await catalogActor(res, session);
         const product = await CatalogProductModel.findById(id).session(session).lean();
         if (!product) return { status: 404, error: "product_not_found" };
+        checkVersion(req, product);
         if (!transition.from.includes(product.status)) return { status: 409, error: "invalid_status_transition" };
         if (action === "publish") {
           const ids = product.images.map((image: { assetId: string }) => image.assetId);
@@ -143,13 +149,14 @@ export function createAdminCatalogRouter(config: AdminAuthConfig): Router {
         }], { session });
         return { status: 200, state: transition.to };
       });
-      if (result.status !== 200) return sendError(res, result.status, result.error!);
+      if (result.status !== 200) return catalogError(res, result.status, result.error!);
       res.json({ id, status: result.state });
     } catch (error) {
-      if (error instanceof CatalogValidationError) return sendError(res, 422, error.message);
-      if (isDuplicateKey(error)) return sendError(res, 409, "catalog_conflict");
+      if (error instanceof CatalogValidationError) return catalogError(res, 422, error.message);
+      if (isDuplicateKey(error)) return catalogError(res, 409, "catalog_conflict");
       throw error;
     }
   }));
+  router.use(guardErrors);
   return router;
 }

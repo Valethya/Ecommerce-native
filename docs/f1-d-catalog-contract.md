@@ -1,7 +1,7 @@
 # F1-D — Catalog domain: implementation contract
 
-**Status:** implementation authorized; Draft PR, no merge until evidence and adversarial review.  
-**Baseline:** `master` after PR #5, merge commit `51a37170f9bc5e20c7e2d47c5a8519537ab99f1e`.  
+**Status:** implementation authorized; Draft PR, no merge until evidence and adversarial review.
+**Baseline:** `master` after PR #5, merge commit `51a37170f9bc5e20c7e2d47c5a8519537ab99f1e`.
 **Authority:** frozen `docs/spec/ecommerce-native-0.15.5.md`, especially §14.1–14.14; accepted ADR-001–004, `docs/invariants.md`, and F1-C administrative permissions.
 
 ## Domain and persistence

@@ -3,9 +3,9 @@ import mongoose from "mongoose";
 import sharp from "sharp";
 import { z } from "zod";
 import type { AdminAuthConfig } from "../admin/config.js";
-import { asyncRoute, objectIdText, sendError } from "../admin/http-helpers.js";
+import { asyncRoute, objectIdText } from "../admin/http-helpers.js";
 import { createRequireAuth, createRequireCsrf } from "../admin/middleware.js";
-import { catalogActor } from "./audit.js";
+import { catalogError, catalogActor, checkVersion } from "./audit.js";
 import { CatalogCollectionModel, CatalogEventModel, CatalogImage, CatalogProductModel, CatalogVariantModel, MAX_PRODUCT_IMAGES } from "./models.js";
 import { CatalogValidationError } from "./validation.js";
 
@@ -21,12 +21,12 @@ const memberships = z.strictObject({
 export function imageReader(publicOnly: boolean) {
   return asyncRoute(async (req, res) => {
     const assetId = objectIdText(req.params.assetId);
-    if (!assetId) return sendError(res, 404, "image_not_found");
+    if (!assetId) return catalogError(res, 404, "image_not_found");
     const product = await CatalogProductModel.findOne({
       "images.assetId": assetId, ...(publicOnly ? { status: "active" } : {})
     }, { _id: 1 });
     const asset = product && await CatalogImage.findOne({ _id: assetId, productId: product._id });
-    if (!asset) return sendError(res, 404, "image_not_found");
+    if (!asset) return catalogError(res, 404, "image_not_found");
     res.set("Cache-Control", "no-store").type("image/webp").send(asset.bytes);
   });
 }
@@ -48,19 +48,21 @@ export function createAssetRouter(config: AdminAuthConfig) {
 
   const mutate = (operation: "upload" | "gallery" | "collections") => asyncRoute(async (req, res) => {
     const productId = objectIdText(req.params.productId);
-    if (!productId) return sendError(res, 400, "invalid_product");
-    const actor = catalogActor(res);
+    if (!productId) return catalogError(res, 400, "invalid_product");
     const replace = req.params.assetId;
     let bytes: Buffer | undefined;
     if (operation === "upload") {
-      if (!Buffer.isBuffer(req.body)) return sendError(res, 400, "invalid_image");
+      if (!Buffer.isBuffer(req.body)) return catalogError(res, 400, "invalid_image");
       try { bytes = await optimize(req.body, req.get("content-type") ?? ""); }
-      catch { return sendError(res, 422, "invalid_image"); }
+      catch { return catalogError(res, 422, "invalid_image"); }
     }
     try {
       const result = await mongoose.connection.transaction(async session => {
+        const actor = await catalogActor(res, session);
         const product = await CatalogProductModel.findById(productId).session(session).lean();
         if (!product) return null;
+        checkVersion(req, product, operation === "gallery" ||
+          (operation === "collections" && product.collectionIds.length > 0));
         let before, after;
         if (operation === "collections") {
           const { collections } = memberships.parse(req.body);
@@ -112,11 +114,11 @@ export function createAssetRouter(config: AdminAuthConfig) {
         }], { session });
         return after;
       });
-      if (!result) return sendError(res, 404, "product_not_found");
+      if (!result) return catalogError(res, 404, "product_not_found");
       res.json(result);
     } catch (error) {
-      if (error instanceof z.ZodError) return sendError(res, 400, "invalid_payload");
-      if (error instanceof CatalogValidationError) return sendError(res, 422, error.message);
+      if (error instanceof z.ZodError) return catalogError(res, 400, "invalid_payload");
+      if (error instanceof CatalogValidationError) return catalogError(res, 422, error.message);
       throw error;
     }
   });

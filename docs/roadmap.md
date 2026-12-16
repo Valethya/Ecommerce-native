@@ -128,7 +128,7 @@
 ## Current risks and governance follow-up
 
 1. F1-C merged but documentation was stale: this roadmap corrects that record; `docs/phase-1.md` must agree.
-2. F1-D exercises F1-C session, CSRF and permission checks. Independent review of the final PR commit remains required.
+2. F1-D exercises F1-C session, CSRF and permission checks. The [corrective review](f1-d-evidence.md#adversarial-review-of-2713e37) found gaps despite green CI. Independent review of the final PR commit remains required.
 3. Specification is ~184k characters; each slice must trace exact canonical sections rather than extrapolate from this summary.
 4. Phase 7 produces the reusable **engine**, not a complete business storefront. Production store implementation and real provider credentials/configuration are separate authorized work.
 5. Time estimates are deliberately excluded until F1-D/F1-E complexity and actual delivery cadence have been measured; number of slices is not percentage of engineering effort.

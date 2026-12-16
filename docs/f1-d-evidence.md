@@ -21,6 +21,8 @@ The numbers follow the [contract](f1-d-catalog-contract.md). Test references lin
 
 All writes below use the existing MFA session, catalog management permission and CSRF header under `/admin/catalog/products/:productId`.
 
+Read the product detail with GET and preserve its quoted ETag. Pass that exact value as If-Match on PATCH /options with seed, PUT /gallery and PUT /collections when replacing existing memberships. Send it on all product edits to detect stale clients. A missing required tag returns 428. A mismatched tag returns 412. Reload the detail and reconcile the intended edit before retrying. Do not blindly replay a replacement with a newer tag.
+
 - PATCH `/options` with `{"options":[{"name":"Tamaño","values":["M","L"]}],"seed":{"Tamaño":"M"}}` in draft. Explicit seed retires active variants and selects an existing identity or creates an inactive one with zero price. Read the product detail, set variant price and activate explicitly. Reverse with `{"options":[],"seed":{}}`. Existing SKUs stay reserved. Ordinary edits without seed must preserve option names and active combinations.
 - PUT `/collections` replaces memberships with `{"collections":[{"id":"<collection ObjectId>","position":1}]}`. Archive retains membership and hides the collection publicly.
 - POST `/images` or PUT `/images/:assetId` with raw JPEG, PNG or WebP and matching MIME type. Sharp decodes locally, applies orientation, bounds the longest edge to 1600 px and emits WebP quality 82 without original metadata. Limits are 5 MiB and 16 million input pixels. Store only optimized bytes in separate MongoDB documents. Budget database space and backups per installation. No provider, credentials or paid infrastructure added.
@@ -29,7 +31,7 @@ All writes below use the existing MFA session, catalog management permission and
 
 ## Verification and dependency impact
 
-Node 24.22.3, MongoDB 8.0.12 single-node rs0. Local Docker exited 139 during initial attempts. The successful rerun used native mongod with the same replica-set contract. Run `npm ci --ignore-scripts`, `npm run check` (typecheck, 74 tests in 12 files, build) and the production smoke step in [CI](../.github/workflows/f1-a-ci.yml) covering readiness, database connectivity, liveness, disabled smoke UI and clean SIGTERM. Existing admin routes emit a Mongoose deprecation warning about the new option.
+Node 24.22.3, MongoDB 8.0.12 single-node rs0. Local Docker exited 139 during initial attempts. The successful rerun used native mongod with the same replica-set contract. Run `npm ci --ignore-scripts`, `npm run check` (typecheck, 83 tests in 12 files, build) and the production smoke step in [CI](../.github/workflows/f1-a-ci.yml) covering readiness, database connectivity, liveness, disabled smoke UI and clean SIGTERM. Existing admin routes emit a Mongoose deprecation warning about the new option.
 
 Initial npm audit flagged 10 packages (3 critical, 4 high, 3 moderate). These are dependency findings, not evidence of compromise.
 
@@ -38,3 +40,21 @@ Initial npm audit flagged 10 packages (3 critical, 4 high, 3 moderate). These ar
 - Vite, Vitest, mocker and source-map tooling affect development or testing. The production entry point does not start a development server.
 
 Updated Express, Mongoose, Zod, Vitest and transitive locks within their major lines. Both `npm audit` and `npm audit --omit=dev` reported zero known vulnerabilities after clean installation. Recheck against the current advisory database before release.
+
+## Adversarial review of 2713e37
+
+**CHANGES REQUIRED.** The [original run](https://github.com/Valethya/Ecommerce-native/actions/runs/49605369606) and a fresh local run passed 74 tests. I reviewed the 21 changed files against master `51a37170f9bc5e20c7e2d47c5a8519537ab99f1e`, including the admin boundary, catalog routes and indexes, tests, dependency lock and planning documents. The workflow and canonical specification did not change. This is a corrective review by the implementer. Gate 10 still requires independent review of the successor commit.
+
+| Risk and gates | Observed before correction | Correction and regression evidence |
+| --- | --- | --- |
+| High · 5, 8, 9 | A session revoked while Sharp decoded an upload still received 200. | Every write attempt reloads the session and current account in its MongoDB transaction and checks expiry, revocation, CSRF binding, MFA and permission. Revocation during decode now gives 401 with zero assets or upload events. This check uses the transaction snapshot. |
+| High · 7, 8, 9 | A stale gallery PUT returned 200 and removed a later upload. | Product detail reads use a consistent snapshot. The API checks If-Match inside the transaction, including on retries. The test preserves both images and rejects stale and missing tags. The same guard protects replacement of existing collection memberships. |
+| High · 1, 2, 4, 7 | Replaying an option conversion after activation returned 200 and disabled the newly activated offer. | Explicit conversions require the observed product version. Two competing conversions yield one 200 and one 412. A failed retirement audit rolls back the new identity, deactivation, version and earlier event. Original round-trip assertions still check the historical ID, SKU, combination and price. |
+| Medium · 6 | During an availability lookup a collection was archived and a product then published. The old query returned the product for a collection in which it was never publicly visible. | Collection resolution, product aggregation and active membership projection share a MongoDB snapshot. The interleaving test returns an empty page. |
+| Audit coverage · 5, 9 | Rejected publication had no corresponding security evidence. | Catalog handlers record rejected writes in the existing admin security log with server request ID and reason. No successful domain event is fabricated. Extra tests check cross-product variant and image references and duplicate memberships. |
+
+Nine additional tests run in the two integration suites. The existing tests supply versions for protected writes and retain their success, rejection and persistence assertions. Reproduce with the commands above and `git diff --check origin/master`. Inspect the exact remote SHA with `gh pr view 6 --json headRefOid,statusCheckRollup,isDraft`.
+
+### Availability boundary
+
+Sections 14.9 and 14.14 distinguish publication from calculated availability. Section 14.11 includes an optional availability filter. Sections 15.1–2 assign physical, reserved and available quantities to inventory. The [roadmap](roadmap.md) assigns that authority to F1-E. F1-D can test filtering by supplied IDs, including matching options on the same active variant, and reject an unsupported request when no source is configured. Real stock activation is deferred to F1-E. Its implementation must verify consistency with inventory at integration time. The catalog snapshot cannot guarantee consistency for an arbitrary injected source.

@@ -1,9 +1,9 @@
 import { Router } from "express";
 import mongoose from "mongoose";
 import type { AdminAuthConfig } from "../admin/config.js";
-import { asyncRoute, isDuplicateKey, objectBody, objectIdText, sendError } from "../admin/http-helpers.js";
+import { asyncRoute, isDuplicateKey, objectBody, objectIdText } from "../admin/http-helpers.js";
 import { createRequireAuth, createRequireCsrf } from "../admin/middleware.js";
-import { catalogActor } from "./audit.js";
+import { catalogError, catalogActor, checkVersion } from "./audit.js";
 import { CatalogEventModel, CatalogProductModel, CatalogVariantModel } from "./models.js";
 import { CatalogValidationError, normalizeSku, normalizeSlug, optionCombinationKey, validateOptions, validatePublication } from "./validation.js";
 
@@ -35,30 +35,31 @@ export function createCatalogEditRouter(config: AdminAuthConfig): Router {
     const id = objectIdText(req.params.productId);
     const body = objectBody(req.body);
     if (!id || !Object.keys(body).length || Object.keys(body).some(k => !["name", "description", "slug", "purchaseLimit"].includes(k))) {
-      return sendError(res, 400, "invalid_product_patch");
+      return catalogError(res, 400, "invalid_product_patch");
     }
     const changes: Change = {};
     const limit = body.purchaseLimit;
     if ("purchaseLimit" in body && (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1)) {
-      return sendError(res, 400, "invalid_purchase_limit");
+      return catalogError(res, 400, "invalid_purchase_limit");
     }
     if ("name" in body) {
-      if (typeof body.name !== "string" || !body.name.trim() || body.name.trim().length > 200) return sendError(res, 400, "invalid_name");
+      if (typeof body.name !== "string" || !body.name.trim() || body.name.trim().length > 200) return catalogError(res, 400, "invalid_name");
       changes.name = body.name.trim();
     }
     if ("description" in body) {
-      if (typeof body.description !== "string" || body.description.length > 20000) return sendError(res, 400, "invalid_description");
+      if (typeof body.description !== "string" || body.description.length > 20000) return catalogError(res, 400, "invalid_description");
       changes.description = body.description.trim();
     }
     try {
       if ("slug" in body) {
-        if (typeof body.slug !== "string") return sendError(res, 400, "invalid_slug");
+        if (typeof body.slug !== "string") return catalogError(res, 400, "invalid_slug");
         changes.slug = normalizeSlug(body.slug);
       }
-      const actor = catalogActor(res);
       const result = await mongoose.connection.transaction(async session => {
+        const actor = await catalogActor(res, session);
         const product = await CatalogProductModel.findById(id).session(session).lean();
         if (!product) return null;
+        checkVersion(req, product);
         const before: Change = {};
         for (const key of Object.keys(changes)) before[key] = product[key];
         const next = { ...product, ...changes };
@@ -85,11 +86,11 @@ export function createCatalogEditRouter(config: AdminAuthConfig): Router {
         }], { session });
         return { id, version: product.__v + 1 };
       });
-      if (!result) return sendError(res, 404, "product_not_found");
+      if (!result) return catalogError(res, 404, "product_not_found");
       res.json(result);
     } catch (error) {
-      if (error instanceof CatalogValidationError) return sendError(res, 422, error.message);
-      if (error instanceof CatalogConflict || isDuplicateKey(error) || (error instanceof Error && error.name === "MongoServerError" && /WriteConflict/.test(error.message))) return sendError(res, 409, "catalog_conflict");
+      if (error instanceof CatalogValidationError) return catalogError(res, 422, error.message);
+      if (error instanceof CatalogConflict || isDuplicateKey(error) || (error instanceof Error && error.name === "MongoServerError" && /WriteConflict/.test(error.message))) return catalogError(res, 409, "catalog_conflict");
       throw error;
     }
   }));
@@ -100,34 +101,35 @@ export function createCatalogEditRouter(config: AdminAuthConfig): Router {
     const body = objectBody(req.body);
     if (!productId || !variantId || !Object.keys(body).length ||
       Object.keys(body).some(k => !["sku", "priceMinor", "purchaseLimit", "active", "imageAssetId"].includes(k))) {
-      return sendError(res, 400, "invalid_variant_patch");
+      return catalogError(res, 400, "invalid_variant_patch");
     }
     const changes: Change = {};
     try {
       if ("sku" in body) {
-        if (body.sku !== null && typeof body.sku !== "string") return sendError(res, 400, "invalid_sku");
+        if (body.sku !== null && typeof body.sku !== "string") return catalogError(res, 400, "invalid_sku");
         changes.sku = normalizeSku(body.sku as string | null);
       }
       if ("priceMinor" in body) {
-        if (!Number.isSafeInteger(body.priceMinor) || (body.priceMinor as number) < 0) return sendError(res, 400, "invalid_price");
+        if (!Number.isSafeInteger(body.priceMinor) || (body.priceMinor as number) < 0) return catalogError(res, 400, "invalid_price");
         changes.priceMinor = body.priceMinor as number;
       }
       if ("purchaseLimit" in body) {
-        if (!Number.isSafeInteger(body.purchaseLimit) || (body.purchaseLimit as number) < 1) return sendError(res, 400, "invalid_purchase_limit");
+        if (!Number.isSafeInteger(body.purchaseLimit) || (body.purchaseLimit as number) < 1) return catalogError(res, 400, "invalid_purchase_limit");
         changes.purchaseLimit = body.purchaseLimit as number;
       }
       if ("active" in body) {
-        if (typeof body.active !== "boolean") return sendError(res, 400, "invalid_active");
+        if (typeof body.active !== "boolean") return catalogError(res, 400, "invalid_active");
         changes.active = body.active;
       }
       if ("imageAssetId" in body) {
-        if (body.imageAssetId !== null && (typeof body.imageAssetId !== "string" || !body.imageAssetId.trim() || body.imageAssetId.length > 200)) return sendError(res, 400, "invalid_image");
+        if (body.imageAssetId !== null && (typeof body.imageAssetId !== "string" || !body.imageAssetId.trim() || body.imageAssetId.length > 200)) return catalogError(res, 400, "invalid_image");
         changes.imageAssetId = body.imageAssetId as string | null;
       }
-      const actor = catalogActor(res);
       const result = await mongoose.connection.transaction(async session => {
+        const actor = await catalogActor(res, session);
         const product = await CatalogProductModel.findById(productId).session(session).lean();
         if (!product) return null;
+        checkVersion(req, product);
         const variant = await CatalogVariantModel.findOne({ _id: variantId, productId }).session(session).lean();
         if (!variant) return null;
         const before: Change = {};
@@ -170,11 +172,11 @@ export function createCatalogEditRouter(config: AdminAuthConfig): Router {
         }], { session });
         return { id: variantId, version: variant.__v + 1 };
       });
-      if (!result) return sendError(res, 404, "variant_not_found");
+      if (!result) return catalogError(res, 404, "variant_not_found");
       res.json(result);
     } catch (error) {
-      if (error instanceof CatalogValidationError) return sendError(res, 422, error.message);
-      if (error instanceof CatalogConflict || isDuplicateKey(error) || (error instanceof Error && /WriteConflict/.test(error.message))) return sendError(res, 409, "catalog_conflict");
+      if (error instanceof CatalogValidationError) return catalogError(res, 422, error.message);
+      if (error instanceof CatalogConflict || isDuplicateKey(error) || (error instanceof Error && /WriteConflict/.test(error.message))) return catalogError(res, 409, "catalog_conflict");
       throw error;
     }
   }));
@@ -189,14 +191,15 @@ export function createCatalogEditRouter(config: AdminAuthConfig): Router {
       (body.purchaseLimit !== undefined && (!Number.isSafeInteger(body.purchaseLimit) || (body.purchaseLimit as number) < 1)) ||
       (body.sku !== undefined && body.sku !== null && typeof body.sku !== "string") ||
       (body.imageAssetId !== undefined && body.imageAssetId !== null && typeof body.imageAssetId !== "string")) {
-      return sendError(res, 400, "invalid_variant");
+      return catalogError(res, 400, "invalid_variant");
     }
     try {
       const sku = normalizeSku(body.sku as string | null | undefined);
-      const actor = catalogActor(res);
       const result = await mongoose.connection.transaction(async session => {
+        const actor = await catalogActor(res, session);
         const product = await CatalogProductModel.findById(productId).session(session).lean();
         if (!product) return null;
+        checkVersion(req, product);
         const optionValues = body.optionValues as Record<string, string>;
         if (Object.values(optionValues).some(v => typeof v !== "string")) throw new CatalogValidationError("invalid_option_value");
         const optionKey = optionCombinationKey(product.options, optionValues);
@@ -223,15 +226,15 @@ export function createCatalogEditRouter(config: AdminAuthConfig): Router {
         await assertPublishable(product, session);
         await CatalogEventModel.create([{
           ...actor, action: "variant.created", entityType: "variant", entityId: variant._id,
-          before: null, after: { optionKey, sku, priceMinor, purchaseLimit, active, imageAssetId }
+          before: null, after: { optionKey, optionValues, sku, priceMinor, purchaseLimit, active, imageAssetId }
         }], { session });
         return String(variant._id);
       });
-      if (!result) return sendError(res, 404, "product_not_found");
+      if (!result) return catalogError(res, 404, "product_not_found");
       res.status(201).json({ id: result });
     } catch (error) {
-      if (error instanceof CatalogValidationError) return sendError(res, 422, error.message);
-      if (error instanceof CatalogConflict || isDuplicateKey(error) || (error instanceof Error && /WriteConflict/.test(error.message))) return sendError(res, 409, "catalog_conflict");
+      if (error instanceof CatalogValidationError) return catalogError(res, 422, error.message);
+      if (error instanceof CatalogConflict || isDuplicateKey(error) || (error instanceof Error && /WriteConflict/.test(error.message))) return catalogError(res, 409, "catalog_conflict");
       throw error;
     }
   }));
@@ -240,18 +243,19 @@ export function createCatalogEditRouter(config: AdminAuthConfig): Router {
     const productId = objectIdText(req.params.productId);
     const body = objectBody(req.body);
     if (!productId || Object.keys(body).some(k => !["options", "seed"].includes(k)) || !Array.isArray(body.options)) {
-      return sendError(res, 400, "invalid_options");
+      return catalogError(res, 400, "invalid_options");
     }
     const options = body.options as { name: string; values: string[] }[];
     if (options.some(o => !o || Object.keys(o).some(k => !["name", "values"].includes(k)) || typeof o.name !== "string" || !Array.isArray(o.values) || o.values.some(v => typeof v !== "string"))) {
-      return sendError(res, 400, "invalid_options");
+      return catalogError(res, 400, "invalid_options");
     }
     try {
       validateOptions(options);
-      const actor = catalogActor(res);
       const result = await mongoose.connection.transaction(async session => {
+        const actor = await catalogActor(res, session);
         const product = await CatalogProductModel.findById(productId).session(session).lean();
         if (!product) return null;
+        checkVersion(req, product, "seed" in body);
         const variants = await CatalogVariantModel.find({ productId, active: true }).session(session).lean();
         // Explicit draft conversion retires old offers without repurposing their identities.
         if ("seed" in body) {
@@ -294,11 +298,11 @@ export function createCatalogEditRouter(config: AdminAuthConfig): Router {
         }], { session });
         return { id: productId };
       });
-      if (!result) return sendError(res, 404, "product_not_found");
+      if (!result) return catalogError(res, 404, "product_not_found");
       res.json(result);
     } catch (error) {
-      if (error instanceof CatalogValidationError) return sendError(res, 422, error.message);
-      if (error instanceof CatalogConflict || isDuplicateKey(error) || (error instanceof Error && /WriteConflict/.test(error.message))) return sendError(res, 409, "catalog_conflict");
+      if (error instanceof CatalogValidationError) return catalogError(res, 422, error.message);
+      if (error instanceof CatalogConflict || isDuplicateKey(error) || (error instanceof Error && /WriteConflict/.test(error.message))) return catalogError(res, 409, "catalog_conflict");
       throw error;
     }
   }));

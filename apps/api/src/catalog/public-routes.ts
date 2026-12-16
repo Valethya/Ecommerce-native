@@ -47,56 +47,59 @@ export function createPublicCatalogRouter(availableVariants?: AvailableVariants)
     if (typeof search === "string" && search.trim()) {
       filter.name = { $regex: escapedRegex(search.trim()), $options: "i" };
     }
-    let collectionId: mongoose.Types.ObjectId | undefined;
-    if (typeof collection === "string") {
-      const found = await CatalogCollectionModel.findOne({ slug: collection, status: "active" }, { _id: 1 }).lean();
-      if (!found) { res.json({ products: [], page }); return; }
-      collectionId = found._id;
-      filter.collectionIds = collectionId;
-    }
-    const match: Record<string, unknown> = { active: true };
-    if (available !== undefined && availableVariants) {
-      match._id = { [available === "true" ? "$in" : "$nin"]: await availableVariants() };
-    }
-    if (options.length) match.$and = options.map((name, i) => ({
-      ["optionValues." + name]: { $regex: "\\A" + escapedRegex(values[i].trim()) + "\\z", $options: "i" }
-    }));
-    const sort: Record<string, 1> = collectionId ? { ["collectionPositions." + String(collectionId)]: 1, _id: 1 } : { _id: 1 };
-    // Apply all predicates to a single offer before pagination. Keep all active siblings for selection.
-    const products = await CatalogProductModel.aggregate([
-      { $match: filter },
-      { $sort: sort },
-      { $project: productProjection },
-      { $lookup: {
-        from: CatalogVariantModel.collection.name, localField: "_id", foreignField: "productId",
-        pipeline: [{ $match: match }, { $limit: 1 }, { $project: { _id: 1 } }], as: "eligible"
-      } },
-      { $match: { "eligible.0": { $exists: true } } },
-      { $skip: (page - 1) * 20 }, { $limit: 20 }, { $unset: "eligible" },
-      { $lookup: {
-        from: CatalogVariantModel.collection.name, localField: "_id", foreignField: "productId",
-        pipeline: [{ $match: { active: true } }, { $project: variantProjection }], as: "variants"
-      } }
-    ]);
-    // Only expose active collection identifiers; archived collections must not leak into public results.
-    const allCollectionIds = products.flatMap((p: { collectionIds?: mongoose.Types.ObjectId[] }) => p.collectionIds ?? []);
-    const activeCollections = await CatalogCollectionModel.find({
-      _id: { $in: allCollectionIds }, status: "active"
-    }, { _id: 1 }).lean();
-    const activeIds = new Set(activeCollections.map((c: { _id: unknown }) => String(c._id)));
-    res.json({ products: products.map((product: any) => ({
-      ...product,
-      collectionIds: (product.collectionIds ?? []).filter((id: unknown) => activeIds.has(String(id))),
-      collectionPositions: Object.fromEntries(
-        Object.entries(product.collectionPositions ?? {}).filter(([id]) => activeIds.has(id))
-      ),
-      options: (product.options ?? []).map((o: { name: string; values: string[] }) => ({
-        name: o.name,
-        values: o.values.filter(value => product.variants.some((v: any) =>
-          v.optionValues?.[o.name]?.toLowerCase() === value.toLowerCase()))
-      })),
-      variants: product.variants.map((v: any) => ({ ...v, imageAssetId: v.imageAssetId ?? product.primaryImageAssetId }))
-    })), page });
+    // Collection visibility, membership and offers must come from one catalog snapshot.
+    await mongoose.connection.getClient().withSession({ snapshot: true }, async session => {
+      let collectionId: mongoose.Types.ObjectId | undefined;
+      if (typeof collection === "string") {
+        const found = await CatalogCollectionModel.findOne({ slug: collection, status: "active" }, { _id: 1 }).session(session).lean();
+        if (!found) { res.json({ products: [], page }); return; }
+        collectionId = found._id;
+        filter.collectionIds = collectionId;
+      }
+      const match: Record<string, unknown> = { active: true };
+      if (available !== undefined && availableVariants) {
+        match._id = { [available === "true" ? "$in" : "$nin"]: await availableVariants() };
+      }
+      if (options.length) match.$and = options.map((name, i) => ({
+        ["optionValues." + name]: { $regex: "\\A" + escapedRegex(values[i].trim()) + "\\z", $options: "i" }
+      }));
+      const sort: Record<string, 1> = collectionId ? { ["collectionPositions." + String(collectionId)]: 1, _id: 1 } : { _id: 1 };
+      // Apply all predicates to a single offer before pagination. Keep all active siblings for selection.
+      const products = await CatalogProductModel.aggregate([
+        { $match: filter },
+        { $sort: sort },
+        { $project: productProjection },
+        { $lookup: {
+          from: CatalogVariantModel.collection.name, localField: "_id", foreignField: "productId",
+          pipeline: [{ $match: match }, { $limit: 1 }, { $project: { _id: 1 } }], as: "eligible"
+        } },
+        { $match: { "eligible.0": { $exists: true } } },
+        { $skip: (page - 1) * 20 }, { $limit: 20 }, { $unset: "eligible" },
+        { $lookup: {
+          from: CatalogVariantModel.collection.name, localField: "_id", foreignField: "productId",
+          pipeline: [{ $match: { active: true } }, { $project: variantProjection }], as: "variants"
+        } }
+      ]).session(session);
+      // Only expose active collection identifiers; archived collections must not leak into public results.
+      const allCollectionIds = products.flatMap((p: { collectionIds?: mongoose.Types.ObjectId[] }) => p.collectionIds ?? []);
+      const activeCollections = await CatalogCollectionModel.find({
+        _id: { $in: allCollectionIds }, status: "active"
+      }, { _id: 1 }).session(session).lean();
+      const activeIds = new Set(activeCollections.map((c: { _id: unknown }) => String(c._id)));
+      res.json({ products: products.map((product: any) => ({
+        ...product,
+        collectionIds: (product.collectionIds ?? []).filter((id: unknown) => activeIds.has(String(id))),
+        collectionPositions: Object.fromEntries(
+          Object.entries(product.collectionPositions ?? {}).filter(([id]) => activeIds.has(id))
+        ),
+        options: (product.options ?? []).map((o: { name: string; values: string[] }) => ({
+          name: o.name,
+          values: o.values.filter(value => product.variants.some((v: any) =>
+            v.optionValues?.[o.name]?.toLowerCase() === value.toLowerCase()))
+        })),
+        variants: product.variants.map((v: any) => ({ ...v, imageAssetId: v.imageAssetId ?? product.primaryImageAssetId }))
+      })), page });
+    });
   }));
   return router;
 }
