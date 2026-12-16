@@ -2,7 +2,7 @@
 
 > **Planning and sequencing only.** Functional authority: [canonical specification 0.15.5](spec/ecommerce-native-0.15.5.md). The frozen specification, including its exclusions, always prevails. This document cannot invent functionality or authorize infrastructure changes. See [freeze record](spec/0.15.5-freeze.md), [ADRs](decisions/README.md), [invariants](invariants.md), and [development workflow](development-workflow.md).
 
-## Verified baseline (2026-10-28)
+## Verified baseline and active work
 
 - Repository: `Valethya/Ecommerce-native`; default branch `master`.
 - PR [#1](https://github.com/Valethya/Ecommerce-native/pull/1) F1-A: merged 2026-09-02.
@@ -10,7 +10,7 @@
 - PR [#3](https://github.com/Valethya/Ecommerce-native/pull/3) governance: merged 2026-09-03.
 - PR [#4](https://github.com/Valethya/Ecommerce-native/pull/4) F1-C: merged 2026-09-27. Its merge supersedes the obsolete `PLANNED` status in prior documents. This is integration evidence, **not** a claim of a fresh line-by-line security audit.
 - On inspected `master`, the API mounts health and administrative identity routes. No catalog, inventory, cart, checkout, order or payment domain modules were present in the inspected tree. Do not interpret roadmap status as a substitute for CI, code review or runtime verification.
-- **Next candidate:** F1-D. Before implementation, verify current `master`, F1-C security assumptions, specification sections and accepted ADRs; obtain explicit authorization for the implementation slice.
+- **Active slice** — [F1-D, Draft PR #6](https://github.com/Valethya/Ecommerce-native/pull/6), based on `51a3717`. See [acceptance evidence](f1-d-evidence.md) and [next task](../NEXT_TASK.md).
 
 ## How to use this roadmap (no guessing)
 
@@ -34,7 +34,7 @@
 | **F1-A — Foundation** | `MERGED` | API runtime, MongoDB boundary, configuration, health, CI and smoke verification | PR #1 |
 | **F1-B — Administrative infrastructure identity** | `MERGED` | Atlas/Vercel infrastructure identifiers; no production provisioning | PR #2 |
 | **F1-C — Administrative identity and access** | `MERGED` | Owner, collaborators, invitations, MFA, sessions, CSRF, authorization and identity evidence | PR #4; integration verified, not a substitute for a fresh security review |
-| **F1-D — Catalog domain** | `NEXT` | Products, variants, options, unique SKUs, prices, purchase limits, publication/archive, historical identity boundaries | F1-C |
+| **F1-D — Catalog domain** | `ACTIVE` | Products, ordered galleries, collections, public filters, variants, options, unique SKUs, prices, purchase limits, publication/archive, historical identity boundaries | F1-C |
 | **F1-E — Inventory domain** | `PLANNED` | Physical stock, availability, immutable movements, justified adjustments, atomic concurrent changes; no checkout reservation yet | F1-D |
 | **F1-F — Technical administration surface** | `PLANNED` | Minimal replaceable administrative exercise surface for catalog/variants/publication/stock; no branded production UI | F1-E |
 | **F1-G — Phase 1 hardening** | `PLANNED` | Permission, invariant, race, integration and adversarial verification | F1-F |
@@ -128,7 +128,7 @@
 ## Current risks and governance follow-up
 
 1. F1-C merged but documentation was stale: this roadmap corrects that record; `docs/phase-1.md` must agree.
-2. F1-C needs a fresh targeted security verification before relying on its boundary for F1-D; no claim that all runtime tests have been rerun in this documentation change.
+2. F1-D exercises F1-C session, CSRF and permission checks. The [corrective review](f1-d-evidence.md#adversarial-review-of-2713e37) found gaps despite green CI. Independent review of the final PR commit remains required.
 3. Specification is ~184k characters; each slice must trace exact canonical sections rather than extrapolate from this summary.
 4. Phase 7 produces the reusable **engine**, not a complete business storefront. Production store implementation and real provider credentials/configuration are separate authorized work.
 5. Time estimates are deliberately excluded until F1-D/F1-E complexity and actual delivery cadence have been measured; number of slices is not percentage of engineering effort.
